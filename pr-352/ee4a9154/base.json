@@ -1,0 +1,146 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "OpenSSF Scorecard gate: before",
+  "output": "base.html",
+  "visual_preset": "signal-flow",
+  "repository": {
+   "url": "git@github.com:kubecost/security-compliance-checks.git",
+   "provider": "github",
+   "revision": "6a1d386e2275457aa1683eb16c2f9e32de728247",
+   "link_mode": "local-only"
+  }
+ },
+ "components": [
+  {
+   "id": "deps",
+   "type": "external",
+   "label": "New dependencies",
+   "sublabel": "from SBOM diff",
+   "pos": [
+    40,
+    200
+   ],
+   "size": [
+    150,
+    60
+   ],
+   "sources": [
+    {
+     "path": "scorecard-check/ossf_check.py",
+     "line": 161,
+     "end_line": 168
+    }
+   ]
+  },
+  {
+   "id": "resolve",
+   "type": "backend",
+   "label": "Resolve source repo",
+   "sublabel": "deps.dev lookup",
+   "pos": [
+    270,
+    200
+   ],
+   "size": [
+    150,
+    60
+   ],
+   "sources": [
+    {
+     "path": "scorecard-check/ossf_check.py",
+     "line": 196,
+     "end_line": 214
+    }
+   ]
+  },
+  {
+   "id": "card",
+   "type": "external",
+   "label": "Scorecard lookup",
+   "sublabel": "api.scorecard.dev",
+   "pos": [
+    500,
+    200
+   ],
+   "size": [
+    150,
+    60
+   ],
+   "sources": [
+    {
+     "path": "scorecard-check/ossf_check.py",
+     "line": 216,
+     "end_line": 228
+    }
+   ]
+  },
+  {
+   "id": "gate",
+   "type": "security",
+   "label": "Gate rule",
+   "sublabel": "Maintained, Code-Review",
+   "pos": [
+    730,
+    200
+   ],
+   "size": [
+    150,
+    60
+   ],
+   "sources": [
+    {
+     "path": "scorecard-check/ossf_check.py",
+     "line": 235,
+     "end_line": 250
+    }
+   ]
+  },
+  {
+   "id": "result",
+   "type": "backend",
+   "label": "PR check",
+   "sublabel": "comment + pass or fail",
+   "pos": [
+    960,
+    200
+   ],
+   "size": [
+    150,
+    60
+   ],
+   "sources": [
+    {
+     "path": "scorecard-check/ossf_check.py",
+     "line": 252,
+     "end_line": 315
+    }
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "id": "c1",
+   "from": "deps",
+   "to": "resolve"
+  },
+  {
+   "id": "c2",
+   "from": "resolve",
+   "to": "card",
+   "label": "slug"
+  },
+  {
+   "id": "c3",
+   "from": "card",
+   "to": "gate",
+   "label": "checks"
+  },
+  {
+   "id": "c4",
+   "from": "gate",
+   "to": "result"
+  }
+ ]
+}

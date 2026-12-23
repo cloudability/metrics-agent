@@ -1,0 +1,188 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "OpenSSF Scorecard gate: after",
+  "output": "head.html",
+  "visual_preset": "signal-flow",
+  "repository": {
+   "url": "git@github.com:kubecost/security-compliance-checks.git",
+   "provider": "github",
+   "revision": "1ffa6bd5cc7fb7b5a3d2c34eb0c3e59a7a880fa1",
+   "link_mode": "local-only"
+  }
+ },
+ "components": [
+  {
+   "id": "deps",
+   "type": "external",
+   "label": "New dependencies",
+   "sublabel": "from SBOM diff",
+   "pos": [
+    40,
+    200
+   ],
+   "size": [
+    150,
+    60
+   ],
+   "sources": [
+    {
+     "path": "scorecard-check/ossf_check.py",
+     "line": 212,
+     "end_line": 219
+    }
+   ]
+  },
+  {
+   "id": "resolve",
+   "type": "backend",
+   "label": "Resolve source repo",
+   "sublabel": "deps.dev lookup",
+   "pos": [
+    270,
+    200
+   ],
+   "size": [
+    150,
+    60
+   ],
+   "sources": [
+    {
+     "path": "scorecard-check/ossf_check.py",
+     "line": 247,
+     "end_line": 265
+    }
+   ]
+  },
+  {
+   "id": "card",
+   "type": "external",
+   "label": "Scorecard lookup",
+   "sublabel": "api.scorecard.dev",
+   "pos": [
+    500,
+    200
+   ],
+   "size": [
+    150,
+    60
+   ],
+   "sources": [
+    {
+     "path": "scorecard-check/ossf_check.py",
+     "line": 267,
+     "end_line": 279
+    }
+   ]
+  },
+  {
+   "id": "gate",
+   "type": "security",
+   "label": "Gate rule",
+   "sublabel": "Maintained, Code-Review",
+   "pos": [
+    730,
+    200
+   ],
+   "size": [
+    150,
+    60
+   ],
+   "sources": [
+    {
+     "path": "scorecard-check/ossf_check.py",
+     "line": 286,
+     "end_line": 295
+    }
+   ]
+  },
+  {
+   "id": "result",
+   "type": "backend",
+   "label": "PR check",
+   "sublabel": "comment + pass or fail",
+   "pos": [
+    960,
+    200
+   ],
+   "size": [
+    150,
+    60
+   ],
+   "sources": [
+    {
+     "path": "scorecard-check/ossf_check.py",
+     "line": 319,
+     "end_line": 402
+    }
+   ]
+  },
+  {
+   "id": "mirror",
+   "type": "security",
+   "label": "Mirror match",
+   "sublabel": "golang.org/x, k8s.io",
+   "pos": [
+    270,
+    380
+   ],
+   "size": [
+    150,
+    60
+   ],
+   "sources": [
+    {
+     "path": "scorecard-check/ossf_check.py",
+     "line": 297,
+     "end_line": 311
+    }
+   ],
+   "tag": "new"
+  }
+ ],
+ "connections": [
+  {
+   "id": "c1",
+   "from": "deps",
+   "to": "resolve"
+  },
+  {
+   "id": "c2",
+   "from": "resolve",
+   "to": "card",
+   "label": "slug"
+  },
+  {
+   "id": "c3",
+   "from": "card",
+   "to": "gate",
+   "label": "checks"
+  },
+  {
+   "id": "c4",
+   "from": "gate",
+   "to": "result"
+  },
+  {
+   "id": "c5",
+   "from": "resolve",
+   "to": "mirror",
+   "label": "verify",
+   "fromSide": "bottom",
+   "toSide": "top",
+   "labelAt": [
+    345,
+    320
+   ]
+  },
+  {
+   "id": "c6",
+   "from": "mirror",
+   "to": "card",
+   "label": "upstream",
+   "fromSide": "right",
+   "toSide": "bottom"
+  }
+ ]
+}
