@@ -4,7 +4,8 @@
 #
 # On every pull request: build an SBOM of the base and head commits with syft, find package
 # names that are new in head, look up each one's OpenSSF Scorecard, comment the table on the PR,
-# and fail if any new dependency scores THRESHOLD or lower. Version bumps are not new.
+# and fail if a new dependency's Dangerous-Workflow check fails, or if it is both unmaintained
+# (Maintained <= 3) and unreviewed (Code-Review <= 2). Version bumps are not new.
 # Run as an org ruleset workflow: "Evaluate" warns only, "Active" blocks merging.
 name: OpenSSF Scorecard check
 
@@ -21,7 +22,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  THRESHOLD: "5"
   INTERNAL_PATTERN: "kubecost|opencost|cloudability|apptio|cldy"
   SYFT_VERSION: "1.57.2"
   SYFT_SHA256: "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b"
@@ -29,10 +29,10 @@ env:
 jobs:
   scorecard:
     name: OpenSSF Scorecard
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -65,6 +65,8 @@ jobs:
           SYFT_CHECK_FOR_APP_UPDATE: "false"
         run: |
           set -euo pipefail
+          # syft loads ./.syft.yaml from its working directory. In the workspace, the PR supplies it.
+          cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/syft" "dir:$RUNNER_TEMP/base" -q --exclude './.git' -o "syft-json=$RUNNER_TEMP/base.json"
           "$RUNNER_TEMP/syft" "dir:$GITHUB_WORKSPACE" -q --exclude './.git' -o "syft-json=$RUNNER_TEMP/head.json"
 
@@ -73,29 +75,40 @@ jobs:
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/ossf_check.py" <<'OSSF_CHECK_PY'
-          """Find dependencies a pull request adds and look up their OpenSSF Scorecard.
+          """Find dependencies a pull request adds and check their OpenSSF Scorecard.
 
           Usage: ossf_check.py <base-syft.json> <head-syft.json> <comment.md>
-          Env:   THRESHOLD (default 5; a score <= THRESHOLD fails), INTERNAL_PATTERN (regex; matching
-                 package names are never sent to outside APIs).
-          Exit:  1 if any new dependency scores <= THRESHOLD, else 0. No comment file when nothing is new.
+          Env:   INTERNAL_PATTERN (regex; matching package names are never sent to outside APIs).
+          Exit:  1 if any new dependency fails the gate, 2 if the check itself fails, else 0.
+                 An API error other than a 404 (after retries for 429, 5xx and network errors) fails the check.
+                 No comment file when nothing is new or the check fails.
+          Gate:  a new dependency fails when its Dangerous-Workflow check fails, or when it is both
+                 unmaintained (Maintained <= 3) and unreviewed (Code-Review <= 2). The overall score is
+                 shown but does not gate: it mostly grades process (signed releases, fuzzing, SAST).
+          Mirrors: a read-only GitHub mirror scores falsely low (Code-Review, Branch-Protection and Maintained at 0), so
+                   golang.org/x/<name> (upstream go.googlesource.com, reviewed in Gerrit) passes on that basis, and k8s.io
+                   staging modules are judged on kubernetes/kubernetes. See mirror_basis.
           A "new dependency" is a package name absent from the base branch; version bumps are not new.
-          Sources: deps.dev (package -> source repo, Scorecard), then api.scorecard.dev as a fallback.
+          Sources: deps.dev finds the source repo. Scorecard comes from api.scorecard.dev (weekly scans);
+                   deps.dev, whose Scorecard data can be months old, is used when that has none of the gate's checks.
           """
 
           from __future__ import annotations
 
+          import http.client
           import json
           import os
           import re
           import sys
+          import time
           import urllib.error
           import urllib.parse
           import urllib.request
-          from collections.abc import Callable
+          from collections.abc import Callable, Mapping
           from concurrent.futures import ThreadPoolExecutor
           from dataclasses import dataclass
           from pathlib import Path
+          from typing import TypeGuard
 
           MARKER = "<!-- ossf-scorecard-check -->"
           DEPS = "https://api.deps.dev/v3"
@@ -111,6 +124,54 @@ jobs:
           }
           GH_SLUG = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
           COMMENT_LIMIT = 60000  # GitHub caps comment bodies at 65,536 characters
+          ATTEMPTS = 3  # per URL, for a 429, a 5xx or a network error
+          RETRY_CAP = 10.0  # seconds
+
+          GO_UPSTREAM = "upstream-mirror: go.googlesource.com (Gerrit review)"
+          K8S_UPSTREAM = "kubernetes/kubernetes"
+          # Directories of kubernetes/kubernetes staging/src/k8s.io/, whose GitHub repos are read-only mirrors.
+          # Source: kubernetes/kubernetes@8bee682f9af5b0dfe47a353d6256d6b6231cf65d (2026-12-23). A module missing here
+          # (a new staging repo) just gets the normal gate. Not mirrors, so absent: klog, utils, kube-openapi.
+          K8S_STAGING = frozenset(
+              {
+                  "api",
+                  "apiextensions-api",
+                  "apiextensions-apiserver",
+                  "apimachinery",
+                  "apiserver",
+                  "cli-runtime",
+                  "client-go",
+                  "cloud-provider",
+                  "cluster-bootstrap",
+                  "code-generator",
+                  "component-base",
+                  "component-helpers",
+                  "controller-manager",
+                  "cri-api",
+                  "cri-client",
+                  "cri-streaming",
+                  "csi-translation-lib",
+                  "dynamic-resource-allocation",
+                  "endpointslice",
+                  "externaljwt",
+                  "kms",
+                  "ktesting",
+                  "kube-aggregator",
+                  "kube-controller-manager",
+                  "kube-proxy",
+                  "kube-scheduler",
+                  "kubectl",
+                  "kubelet",
+                  "metrics",
+                  "mount-utils",
+                  "pod-security-admission",
+                  "sample-apiserver",
+                  "sample-cli-plugin",
+                  "sample-controller",
+                  "streaming",
+              }
+          )
+          MODULE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 
           Fetch = Callable[[str], object | None]
 
@@ -123,23 +184,58 @@ jobs:
 
 
           @dataclass(frozen=True)
+          class Card:
+              score: float | None
+              date: str
+              checks: Mapping[str, float]  # check name -> 0..10; checks Scorecard could not run (-1) are left out
+
+
+          @dataclass(frozen=True)
           class Row:
               pkg: Pkg
               source: str | None
-              score: float | None
-              status: str  # low | ok | no-score | no-source | internal
+              card: Card | None
+              status: str  # fail | ok | no-score | no-source | internal
+              basis: str | None = None  # why a read-only mirror was judged by its upstream; card stays the raw mirror score
+              judged: Card | None = None  # the upstream's Scorecard when it, not the mirror's, decided the status
 
 
-          def http_json(url: str) -> object | None:
+          def _delay(attempt: int, retry_after: str | None) -> float:
+              """Seconds before the next attempt: Retry-After if it is a number, else 1, 2, ...; never over RETRY_CAP."""
+              try:
+                  secs = float(retry_after or "")
+              except ValueError:
+                  secs = -1.0
+              return min(secs if secs >= 0 else 2.0 ** (attempt - 1), RETRY_CAP)
+
+
+          def http_json(url: str, sleep: Callable[[float], None] = time.sleep) -> object | None:
+              """The JSON body, or None on a 404. Anything else that fails raises, so an outage fails the check."""
               if not url.startswith((DEPS + "/", SCORECARD_API + "/")):
                   raise ValueError(f"refusing to fetch unexpected URL: {url}")
+              host = urllib.parse.urlsplit(url).hostname  # error text names the host, never the package
               req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "ossf-scorecard-check"})  # noqa: S310 - https hosts checked above
-              try:
-                  with urllib.request.urlopen(req, timeout=20) as r:  # noqa: S310 - https hosts checked above
-                      body: object = json.loads(r.read().decode())
+              for attempt in range(1, ATTEMPTS + 1):
+                  try:
+                      with urllib.request.urlopen(req, timeout=20) as r:  # noqa: S310 - https hosts checked above
+                          raw = r.read()
+                  except urllib.error.HTTPError as e:
+                      if e.code == 404:
+                          return None
+                      if e.code != 429 and e.code < 500:
+                          raise RuntimeError(f"{host}: HTTP {e.code}") from None
+                      why, wait = f"HTTP {e.code}", _delay(attempt, e.headers.get("Retry-After") if e.code == 429 else None)
+                  except (OSError, http.client.HTTPException) as e:  # timeouts, URLError, resets, short reads
+                      why, wait = type(e).__name__, _delay(attempt, None)
+                  else:
+                      try:
+                          body: object = json.loads(raw.decode())
+                      except (UnicodeDecodeError, json.JSONDecodeError):
+                          raise RuntimeError(f"{host}: response is not JSON") from None
                       return body
-              except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError):
-                  return None  # missing package or API outage both read as "no data"; reported, never fatal
+                  if attempt < ATTEMPTS:
+                      sleep(wait)
+              raise RuntimeError(f"{host}: {why} after {ATTEMPTS} attempts")
 
 
           def parse_purl(purl: str) -> Pkg | None:
@@ -161,10 +257,39 @@ jobs:
               return {p for a in doc["artifacts"] if isinstance(a, dict) and (p := parse_purl(str(a.get("purl") or "")))}
 
 
+          def _valid_slug(slug: str) -> str | None:
+              if not GH_SLUG.match(slug):
+                  return None
+              _, repo = slug.split("/", 1)
+              return None if repo in {".", ".."} else slug
+
+
+          def _valid_score(val: object) -> float | None:
+              if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+                  return None
+              return float(val)
+
+
+          def _card(body: object) -> Card | None:
+              """A Scorecard result: api.scorecard.dev sends {score, date, checks}, deps.dev {overallScore, date, checks}."""
+              if not isinstance(body, dict):
+                  return None
+              raw = body.get("checks")
+              checks = {
+                  c["name"]: val
+                  for c in (raw if isinstance(raw, list) else [])
+                  if isinstance(c, dict) and isinstance(c.get("name"), str) and (val := _valid_score(c.get("score"))) is not None
+              }
+              score = _valid_score(body["score"] if "score" in body else body.get("overallScore"))
+              if score is None and not checks:
+                  return None
+              return Card(score, str(body.get("date") or "")[:10], checks)
+
+
           def new_packages(base: set[Pkg], head: set[Pkg]) -> list[Pkg]:
               known = {(p.eco, p.name) for p in base}
               latest: dict[tuple[str, str], Pkg] = {}
-              for p in sorted(head):
+              for p in sorted(head, key=lambda x: (x.eco, x.name, x.version not in {"", "UNKNOWN"}, x.version)):
                   if (p.eco, p.name) not in known:
                       latest[(p.eco, p.name)] = p
               return sorted(latest.values())
@@ -178,90 +303,192 @@ jobs:
                   body = self.fetch(url)
                   return body if isinstance(body, dict) else {}
 
-              def source_repo(self, pkg: Pkg) -> str | None:
-                  if pkg.eco == "github":
-                      slug = "/".join(pkg.name.split("/")[:2])
-                      return slug if GH_SLUG.match(slug) else None
-                  if pkg.eco == "golang" and pkg.name.startswith("github.com/"):
-                      slug = "/".join(pkg.name.split("/")[1:3])
-                      return slug if GH_SLUG.match(slug) else None
-                  system = DEPS_SYSTEMS.get(pkg.eco)
-                  if not system:
-                      return None
-                  base = f"{DEPS}/systems/{system}/packages/{urllib.parse.quote(pkg.name, safe='')}"
-                  version = pkg.version
-                  if not version or version == "UNKNOWN":
-                      versions = self._get(base).get("versions")
-                      default = (
-                          [v for v in versions if isinstance(v, dict) and v.get("isDefault")]
-                          if isinstance(versions, list)
-                          else []
-                      )
-                      key = default[0].get("versionKey") if default else None
-                      version = str(key.get("version")) if isinstance(key, dict) and key.get("version") else ""
-                      if not version:
-                          return None
+              def _default_version(self, base: str) -> str:
+                  versions = self._get(base).get("versions")
+                  default = (
+                      [v for v in versions if isinstance(v, dict) and v.get("isDefault")] if isinstance(versions, list) else []
+                  )
+                  key = default[0].get("versionKey") if default else None
+                  return str(key.get("version")) if isinstance(key, dict) and key.get("version") else ""
+
+              def _source_from_version(self, base: str, version: str) -> str | None:
                   info = self._get(f"{base}/versions/{urllib.parse.quote(version, safe='')}")
                   projects = info.get("relatedProjects")
                   for rp in projects if isinstance(projects, list) else []:
                       key = rp.get("projectKey") if isinstance(rp, dict) else None
                       pid = str(key.get("id", "")) if isinstance(key, dict) else ""
                       if isinstance(rp, dict) and rp.get("relationType") == "SOURCE_REPO" and pid.startswith("github.com/"):
-                          slug = pid.removeprefix("github.com/")
-                          return slug if GH_SLUG.match(slug) else None
+                          return _valid_slug(pid.removeprefix("github.com/"))
                   return None
 
-              def score(self, slug: str) -> float | None:
-                  sc = self._get(f"{DEPS}/projects/{urllib.parse.quote('github.com/' + slug, safe='')}").get("scorecard")
-                  if isinstance(sc, dict) and isinstance(sc.get("overallScore"), (int, float)):
-                      return float(sc["overallScore"])
-                  alt = self._get(f"{SCORECARD_API}/{slug}").get("score")
-                  return float(alt) if isinstance(alt, (int, float)) else None
+              def source_repo(self, pkg: Pkg) -> str | None:
+                  if pkg.eco == "github":
+                      return _valid_slug("/".join(pkg.name.split("/")[:2]))
+                  if pkg.eco in {"golang", "swift"} and pkg.name.startswith("github.com/"):
+                      return _valid_slug("/".join(pkg.name.split("/")[1:3]))
+                  system = DEPS_SYSTEMS.get(pkg.eco)
+                  if not system:
+                      return None
+                  deps_name = pkg.name.replace("/", ":", 1) if pkg.eco == "maven" else pkg.name
+                  base = f"{DEPS}/systems/{system}/packages/{urllib.parse.quote(deps_name, safe='')}"
+                  version = pkg.version
+                  if version and version != "UNKNOWN":
+                      slug = self._source_from_version(base, version)
+                      if slug:
+                          return slug
+                  default_version = self._default_version(base)
+                  if not default_version or default_version == version:
+                      return None
+                  return self._source_from_version(base, default_version)
+
+              def card(self, slug: str) -> Card | None:
+                  fresh = _card(self._get(f"{SCORECARD_API}/{slug}"))
+                  if gated(fresh):
+                      return fresh
+                  # The fresh scan is missing or has none of the gate's checks; deps.dev's older scan may have them.
+                  stale = _card(
+                      self._get(f"{DEPS}/projects/{urllib.parse.quote('github.com/' + slug, safe='')}").get("scorecard")
+                  )
+                  return stale if gated(stale) or fresh is None else fresh
+
+
+          GATE_CHECKS = ("Dangerous-Workflow", "Maintained", "Code-Review")
+
+
+          def gated(c: Card | None) -> TypeGuard[Card]:
+              """Whether a Scorecard result has any check the gate reads."""
+              return c is not None and any(k in c.checks for k in GATE_CHECKS)
+
+
+          def gate(checks: Mapping[str, float]) -> str | None:
+              """Why a dependency fails the gate, or None. A check Scorecard could not run never fails."""
+              dw = checks.get("Dangerous-Workflow")
+              if dw is not None and dw < 10:
+                  return f"Dangerous-Workflow {dw:g}"
+              m, cr = checks.get("Maintained"), checks.get("Code-Review")
+              if m is not None and cr is not None and m <= 3 and cr <= 2:
+                  return f"Maintained {m:g}, Code-Review {cr:g}"
+              return None
+
+
+          def mirror_basis(pkg: Pkg, slug: str | None) -> tuple[str, str | None] | None:
+              """(basis, upstream repo to score or None) for a verified read-only mirror, else None.
+
+              Fail secure: the module path must be on the upstream's own domain AND deps.dev must resolve it to the
+              expected GitHub repo (golang/<name>, kubernetes/<name>). Anything else gets the normal gate.
+              """
+              parts = pkg.name.split("/")
+              if pkg.eco != "golang" or slug is None:
+                  return None
+              if parts[:2] == ["golang.org", "x"] and len(parts) >= 3 and MODULE_NAME.match(parts[2]):
+                  return (GO_UPSTREAM, None) if slug == f"golang/{parts[2]}" else None
+              if parts[0] == "k8s.io" and len(parts) >= 2 and parts[1] in K8S_STAGING:
+                  return (f"upstream-mirror: {K8S_UPSTREAM}", K8S_UPSTREAM) if slug == f"kubernetes/{parts[1]}" else None
+              return None
 
 
           def compile_internal(pattern: str) -> re.Pattern[str]:
-              return re.compile(rf"(^|[/@.])({pattern})([/._-]|$)", re.IGNORECASE)
+              if not pattern.strip():
+                  return re.compile(r"(?!)")
+              return re.compile(rf"(^|[/@._-])({pattern})([/._-]|$)", re.IGNORECASE)
 
 
-          def evaluate(pkgs: list[Pkg], resolver: Resolver, threshold: float, internal: re.Pattern[str]) -> list[Row]:
-              def one(p: Pkg) -> Row:
+          def evaluate(pkgs: list[Pkg], resolver: Resolver, internal: re.Pattern[str]) -> list[Row]:
+              def resolve_one(p: Pkg) -> tuple[Pkg, str | None, str | None]:
                   if internal.search(p.name):
-                      return Row(p, None, None, "internal")
+                      return (p, None, "internal")
                   slug = resolver.source_repo(p)
                   if not slug:
-                      return Row(p, None, None, "no-source")
+                      return (p, None, "no-source")
                   if internal.search(slug):
-                      return Row(p, slug, None, "internal")
-                  s = resolver.score(slug)
-                  return Row(p, slug, s, "no-score" if s is None else ("low" if s <= threshold else "ok"))
+                      return (p, slug, "internal")
+                  return (p, slug, None)
 
               with ThreadPoolExecutor(max_workers=16) as pool:
-                  return list(pool.map(one, pkgs))
+                  resolved = list(pool.map(resolve_one, pkgs))
+                  mirrors = {p: mirror_basis(p, slug) if st is None else None for p, slug, st in resolved}
+                  wanted = {slug for _, slug, st in resolved if st is None and slug is not None}
+                  wanted |= {m[1] for m in mirrors.values() if m and m[1]}
+                  unique_slugs = sorted(wanted)
+                  cards = dict(zip(unique_slugs, pool.map(resolver.card, unique_slugs), strict=True))
+
+              rows: list[Row] = []
+              for p, slug, st in resolved:
+                  c = cards.get(slug) if st is None and slug is not None else None
+                  mirror = mirrors[p]
+                  if st is not None:
+                      rows.append(Row(p, slug, None, st))
+                  elif mirror and mirror[1] is None:
+                      rows.append(Row(p, slug, c, "ok", mirror[0]))
+                  elif mirror and mirror[1] and gated(up := cards.get(mirror[1])):
+                      rows.append(Row(p, slug, c, "fail" if gate(up.checks) else "ok", mirror[0], up))
+                  elif gated(c):
+                      rows.append(Row(p, slug, c, "fail" if gate(c.checks) else "ok"))
+                  else:
+                      rows.append(Row(p, slug, c, "no-score"))
+              return rows
 
 
           def md(s: object) -> str:
-              return str(s).replace("\\", "\\\\").replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;").replace("\n", " ")
+              return (
+                  str(s)
+                  .replace("\\", "\\\\")
+                  .replace("|", "\\|")
+                  .replace("`", "\\`")
+                  .replace("<", "&lt;")
+                  .replace(">", "&gt;")
+                  .replace("\r", " ")
+                  .replace("\n", " ")
+              )
 
 
-          ORDER = {"low": 0, "no-score": 1, "no-source": 2, "ok": 3, "internal": 4}
+          def code(s: object) -> str:
+              # A code span shows text as typed: no HTML, links or @mentions. Backslash escapes do not
+              # work in one, so a backtick in the text gets a longer fence (CommonMark, code spans).
+              text = str(s).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+              if not text:
+                  return ""
+              fence = "`" * (max((len(run) for run in re.findall("`+", text)), default=0) + 1)
+              pad = " " if text[0] == "`" or text[-1] == "`" else ""
+              return f"{fence}{pad}{text}{pad}{fence}"
+
+
+          ORDER = {"fail": 0, "no-score": 1, "no-source": 2, "ok": 3, "internal": 4}
           LABEL = {
-              "low": ":x: score 5 or lower",
-              "no-score": ":warning: no Scorecard",
+              "no-score": ":warning: no Scorecard data",
               "no-source": ":warning: source repo not found",
               "ok": ":white_check_mark: ok",
               "internal": "internal, not checked",
           }
 
 
-          def render(rows: list[Row], threshold: float, limit: int = COMMENT_LIMIT) -> str:
-              rows = sorted(rows, key=lambda r: (ORDER[r.status], r.score if r.score is not None else 99, r.pkg))
-              low = sum(r.status == "low" for r in rows)
-              t = f"{threshold:g}"
+          def _num(val: float | None) -> str:
+              return "-" if val is None else f"{val:g}"
+
+
+          def why(r: Row) -> str | None:
+              """Why a row fails: the judged Scorecard (a mirror's upstream) if there is one, else its own."""
+              card = r.judged or r.card
+              return gate(card.checks) if card else None
+
+
+          def why_ok(r: Row) -> str:
+              """The upstream's gate checks, for a mirror judged on kubernetes/kubernetes."""
+              checks = r.judged.checks if r.judged else {}
+              return ", ".join(f"{k} {checks[k]:g}" for k in ("Maintained", "Code-Review") if k in checks)
+
+
+          def render(rows: list[Row], limit: int = COMMENT_LIMIT) -> str:
+              def overall(r: Row) -> float:
+                  return r.card.score if r.card and r.card.score is not None else 99
+
+              rows = sorted(rows, key=lambda r: (ORDER[r.status], overall(r), r.pkg))
+              failed = sum(r.status == "fail" for r in rows)
               verdict = (
-                  f"**:x: {low} new {'dependency scores' if low == 1 else 'dependencies score'} {t} or lower.** "
+                  f"**:x: {failed} new {'dependency fails' if failed == 1 else 'dependencies fail'} the supply-chain gate.** "
                   "This check fails. Replace the dependency, or ask a security admin to bypass."
-                  if low
-                  else f"**:white_check_mark: No new dependency scores {t} or lower.**"
+                  if failed
+                  else "**:white_check_mark: No new dependency fails the supply-chain gate.**"
               )
               head = [
                   MARKER,
@@ -273,26 +500,68 @@ jobs:
                       "[OpenSSF Scorecard](https://scorecard.dev) grades a project's security practices from 0 to 10."
                   ),
                   "",
+                  (
+                      "A dependency fails when its Dangerous-Workflow check fails, or when it is both unmaintained "
+                      "(Maintained 3 or lower) and unreviewed (Code-Review 2 or lower). "
+                      "The overall score is shown but does not gate."
+                  ),
+                  "",
                   verdict,
                   "",
-                  "| Package | Ecosystem | Source repo | Scorecard | Result |",
-                  "|---|---|---|---|---|",
+                  "| Package | Ecosystem | Source repo | Scorecard | " + " | ".join(GATE_CHECKS) + " | Scanned | Result |",
+                  "|---|---|---|---|---|---|---|---|---|",
               ]
-              tail = ["", "_Scores from [deps.dev](https://deps.dev) and [api.scorecard.dev](https://api.scorecard.dev)._"]
+              mirrored = any(r.basis for r in rows)
+              tail = [
+                  *(
+                      [
+                          "",
+                          (
+                              "_Rows marked upstream-mirror are read-only GitHub mirrors, which score falsely low "
+                              "(Code-Review, Branch-Protection and Maintained at 0). Their columns show the raw mirror "
+                              "scan, which does not decide the result: golang.org/x modules pass on their go.googlesource.com "
+                              "upstream (Gerrit review), and k8s.io staging modules are judged on kubernetes/kubernetes._"
+                          ),
+                      ]
+                      if mirrored
+                      else []
+                  ),
+                  "",
+                  (
+                      "_Scores from [api.scorecard.dev](https://api.scorecard.dev), else [deps.dev](https://deps.dev), "
+                      "whose Scorecard data can be months old (see Scanned)._"
+                  ),
+                  "",
+                  (
+                      "_A source repo is the package's own claim, as deps.dev records it, "
+                      "so a passing row grades that repo, not where the package came from._"
+                  ),
+              ]
               body: list[str] = []
               size = sum(len(x) + 1 for x in head + tail) + 80
               for i, r in enumerate(rows):
                   src = f"[{md(r.source)}](https://scorecard.dev/viewer/?uri=github.com/{md(r.source)})" if r.source else "-"
+                  c = r.card
+                  checks: Mapping[str, float] = c.checks if c else {}
+                  label = f":x: {why(r)}" if r.status == "fail" else LABEL[r.status]
+                  if r.basis:
+                      label += f" ({md(r.basis)}{'; ' + why_ok(r) if r.judged else ''})"
                   line = (
-                      f"| `{md(r.pkg.name)}` {md(r.pkg.version)} | {md(r.pkg.eco)} | {src} | "
-                      f"{'-' if r.score is None else f'{r.score:g}'} | {LABEL[r.status]} |"
+                      f"| {code(r.pkg.name)} {code(r.pkg.version)} | {md(r.pkg.eco)} | {src} | {_num(c.score if c else None)} | "
+                      + " | ".join(_num(checks.get(k)) for k in GATE_CHECKS)
+                      + f" | {md(c.date) if c and c.date else '-'} | {label} |"
                   )
                   if size + len(line) + 1 > limit:
-                      body.append(f"| … {len(rows) - i} more rows in the job summary | | | | |")
+                      body.append(f"| … {len(rows) - i} more rows in the job summary |" + " |" * 8)
                       break
                   body.append(line)
                   size += len(line) + 1
               return "\n".join(head + body + tail)
+
+
+          def command_data(s: str) -> str:
+              # Package names come from the PR; a raw newline would start a new workflow command.
+              return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
           def main(argv: list[str]) -> int:
@@ -300,26 +569,32 @@ jobs:
                   print(__doc__, file=sys.stderr)
                   return 2
               base, head, out = (Path(a) for a in argv)
-              threshold = float(os.environ.get("THRESHOLD", "5"))
+              try:
+                  return check(base, head, out)
+              except Exception as exc:  # noqa: BLE001 - a crash must exit 2 ("the check failed"), never 1 ("a low score")
+                  print(f"ossf_check failed: {exc!r}", file=sys.stderr)
+                  return 2
+
+
+          def check(base: Path, head: Path, out: Path) -> int:
               internal = compile_internal(os.environ.get("INTERNAL_PATTERN", "kubecost|opencost|cloudability|apptio|cldy"))
               pkgs = new_packages(load_sbom(base), load_sbom(head))
               if not pkgs:
                   print("No new dependencies in this PR.")
                   return 0
-              rows = evaluate(pkgs, Resolver(http_json), threshold, internal)
-              out.write_text(render(rows, threshold))
+              rows = evaluate(pkgs, Resolver(http_json), internal)
+              out.write_text(render(rows))
               summary = os.environ.get("GITHUB_STEP_SUMMARY")
               if summary:
                   with open(summary, "a") as fh:
-                      fh.write(render(rows, threshold, limit=900_000) + "\n")
-              low = [r for r in rows if r.status == "low"]
-              for r in low:
-                  print(
-                      f"::error title=OpenSSF Scorecard {r.score:g}::{r.pkg.eco}:{r.pkg.name} ({r.source}) scores "
-                      f"{r.score:g}, at or below {threshold:g}"
-                  )
-              print(f"{len(rows)} new dependencies, {len(low)} at or below {threshold:g}.")
-              return 1 if low else 0
+                      fh.write(render(rows, limit=900_000) + "\n")
+              failed = [r for r in rows if r.status == "fail"]
+              for r in failed:
+                  what = command_data(f"{r.pkg.eco}:{r.pkg.name} ({r.source})")
+                  why_ = why(r)
+                  print(f"::error title=OpenSSF Scorecard gate::{what} fails the supply-chain gate: {why_}")
+              print(f"{len(rows)} new dependencies, {len(failed)} failing the gate.")
+              return 1 if failed else 0
 
 
           if __name__ == "__main__":
@@ -330,7 +605,8 @@ jobs:
           echo "status=$?" >> "$GITHUB_OUTPUT"
 
       - name: Comment on the pull request
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && (steps.check.outputs.status == '0' || steps.check.outputs.status == '1')
+        continue-on-error: true  # the comment is a convenience; the Result step decides the check
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -338,8 +614,9 @@ jobs:
         run: |
           set -euo pipefail
           marker='<!-- ossf-scorecard-check -->'
-          id="$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
-            --jq ".[] | select(.user.type == \"Bot\" and (.body | startswith(\"$marker\"))) | .id" | head -1)" || id=""
+          ids="$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id")"
+          id="${ids%%$'\n'*}"
           if [[ -f "$RUNNER_TEMP/comment.md" ]]; then
             body="$RUNNER_TEMP/comment.md"
           elif [[ -n "$id" ]]; then
@@ -363,7 +640,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$STATUS" in
-            0) echo "No new dependency scores ${THRESHOLD} or lower." ;;
-            1) echo "::error::A new dependency scores ${THRESHOLD} or lower. See the PR comment or job summary."; exit 1 ;;
+            0) echo "No new dependency fails the supply-chain gate." ;;
+            1) echo "::error::A new dependency fails the supply-chain gate. See the PR comment or job summary."; exit 1 ;;
             *) echo "::error::The scorecard check itself failed (exit ${STATUS:-none})."; exit 1 ;;
           esac
